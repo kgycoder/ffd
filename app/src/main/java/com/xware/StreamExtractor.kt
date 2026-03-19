@@ -1,270 +1,285 @@
 package com.xware
 
 import android.annotation.SuppressLint
-import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.*
 import android.widget.FrameLayout
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.ByteArrayInputStream
+import java.util.concurrent.TimeUnit
 
 /**
- * 올바른 WebView 스트림 추출.
- *
- * 핵심 수정사항:
- * - View.GONE → View.INVISIBLE (GONE이면 WebView가 JS 실행 안 함!)
- * - onPageStarted에서 fetch/XHR 오버라이드 주입
- * - ytInitialPlayerResponse 즉시 추출
- * - shouldInterceptRequest 병행
+ * YouTube 페이지 HTML을 OkHttp로 직접 가져와서
+ * fetch/XHR 오버라이드 스크립트를 <head> 최상단에 주입.
+ * → YouTube JS보다 먼저 실행되므로 모든 googlevideo.com 요청 캡처 가능.
  */
 class StreamExtractor(private val activity: MainActivity) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                     "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                     "Chrome/124.0.0.0 Safari/537.36"
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    // YouTube JS보다 먼저 실행될 스크립트
+    private val INJECT_SCRIPT = """
+<script>
+(function(){
+  // fetch 오버라이드
+  var _f=window.fetch;
+  window.fetch=function(r,o){
+    var u=typeof r==='string'?r:(r&&r.url)||'';
+    if(u.indexOf('googlevideo.com')>=0||u.indexOf('videoplayback')>=0)
+      try{window._XW&&window._XW.cap(u)}catch(e){}
+    return _f.apply(this,arguments);
+  };
+  // XHR 오버라이드
+  var _x=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(m,u){
+    var s=String(u||'');
+    if(s.indexOf('googlevideo.com')>=0||s.indexOf('videoplayback')>=0)
+      try{window._XW&&window._XW.cap(s)}catch(e){}
+    return _x.apply(this,arguments);
+  };
+  // video src 감시
+  try{
+    var _sd=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');
+    Object.defineProperty(HTMLMediaElement.prototype,'src',{
+      set:function(v){
+        var s=String(v||'');
+        if(s.indexOf('googlevideo')>=0)try{window._XW&&window._XW.cap(s)}catch(e){}
+        _sd.set.call(this,v);
+      },get:_sd.get,configurable:true
+    });
+  }catch(e){}
+})();
+</script>
+""".trimIndent()
+
     data class Result(val url: String, val title: String = "")
 
-    // JS: fetch와 XHR을 오버라이드해서 googlevideo.com URL 캡처
-    private val JS_OVERRIDE = """
-        (function() {
-            if (window.__xwarePatched) return;
-            window.__xwarePatched = true;
-
-            // fetch 오버라이드
-            var _fetch = window.fetch;
-            window.fetch = function(input) {
-                var u = typeof input === 'string' ? input : (input && input.url) || '';
-                if (u.indexOf('googlevideo.com') >= 0) {
-                    try { window._XW.capture(u); } catch(e){}
-                }
-                return _fetch.apply(this, arguments);
-            };
-
-            // XHR 오버라이드
-            var _open = XMLHttpRequest.prototype.open;
-            XMLHttpRequest.prototype.open = function(m, u) {
-                if (u && u.indexOf('googlevideo.com') >= 0) {
-                    try { window._XW.capture(u); } catch(e){}
-                }
-                return _open.apply(this, arguments);
-            };
-
-            // video src 감시
-            Object.defineProperty(HTMLVideoElement.prototype, 'src', {
-                set: function(v) {
-                    if (v && v.indexOf('googlevideo') >= 0) {
-                        try { window._XW.capture(v); } catch(e){}
-                    }
-                    this.setAttribute('src', v);
-                }
-            });
-        })();
-    """.trimIndent()
-
-    // JS: ytInitialPlayerResponse에서 즉시 URL 추출
-    private val JS_EXTRACT_IMMEDIATE = """
-        (function() {
-            try {
-                var p = window.ytInitialPlayerResponse;
-                if (!p || !p.streamingData) { window._XW.log('ytInitialPlayerResponse 없음'); return; }
-
-                var fmts = (p.streamingData.adaptiveFormats || [])
-                    .concat(p.streamingData.formats || [])
-                    .filter(function(f){ return f.mimeType && f.mimeType.indexOf('audio/')===0 && f.url; });
-
-                fmts.sort(function(a,b){ return (b.bitrate||0)-(a.bitrate||0); });
-
-                if (fmts.length > 0) {
-                    window._XW.log('ytInitialPlayerResponse에서 URL 발견: ' + fmts.length + '개');
-                    window._XW.capture(fmts[0].url);
-                } else {
-                    window._XW.log('ytInitialPlayerResponse에 audio URL 없음');
-                }
-
-                // 제목도 추출
-                var title = p.videoDetails && p.videoDetails.title || '';
-                if (title) window._XW.setTitle(title);
-
-            } catch(e) {
-                window._XW.log('extract 오류: ' + e.toString());
-            }
-        })();
-    """.trimIndent()
-
-    // JS: autoplay 강제 트리거
-    private val JS_AUTOPLAY = """
-        (function() {
-            // video 태그 강제 play
-            var videos = document.querySelectorAll('video');
-            videos.forEach(function(v) {
-                v.muted = false;
-                v.volume = 0.5;
-                v.play().catch(function(){});
-            });
-
-            // YouTube 플레이어 버튼 클릭
-            var playBtn = document.querySelector('.ytp-play-button[data-title-no-tooltip="Play"]')
-                       || document.querySelector('button.ytp-play-button')
-                       || document.querySelector('[aria-label="Play"]');
-            if (playBtn) playBtn.click();
-
-            // YouTube movie_player API
-            var mp = document.getElementById('movie_player');
-            if (mp && mp.playVideo) { try { mp.playVideo(); } catch(e){} }
-        })();
-    """.trimIndent()
-
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun extract(videoId: String, onResult: (Result?) -> Unit) {
         mainHandler.post {
             var captured = false
             var capturedTitle = ""
 
+            // ★ INVISIBLE (GONE이면 JS 미실행)
             val container = FrameLayout(activity)
-            // ★ 핵심: INVISIBLE (GONE이면 JS 미실행!)
             container.visibility = View.INVISIBLE
-
-            val rootView = activity.window.decorView as ViewGroup
-            // 1×1 픽셀로 레이아웃에 추가 (렌더링은 안 되지만 JS는 실행됨)
-            rootView.addView(container, ViewGroup.LayoutParams(1, 1))
-
-            val wv = WebView(activity)
-            container.addView(wv, ViewGroup.LayoutParams(
+            val root = activity.window.decorView as ViewGroup
+            root.addView(container, ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             ))
 
-            // ★ WebView 설정
+            val wv = WebView(activity)
+            container.addView(wv)
+
             wv.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
-                userAgentString =
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-                    "AppleWebKit/537.36 (KHTML, like Gecko) " +
-                    "Chrome/124.0.0.0 Safari/537.36"
+                userAgentString = UA
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                allowFileAccess = false
                 cacheMode = WebSettings.LOAD_NO_CACHE
+                databaseEnabled = true
+                allowFileAccess = false
             }
 
             CookieManager.getInstance().apply {
                 setAcceptCookie(true)
                 setAcceptThirdPartyCookies(wv, true)
+                flush()
             }
 
-            // ★ JS 인터페이스: Android ↔ WebView 통신
-            wv.addJavascriptInterface(object : Any() {
+            fun cleanup() {
+                mainHandler.post {
+                    try { wv.stopLoading(); wv.destroy() } catch (e: Exception) {}
+                    try { root.removeView(container) } catch (e: Exception) {}
+                }
+            }
 
+            fun dbg(msg: String) {
+                android.util.Log.d("XWare/Extract", msg)
+                activity.sendToWebView("""{"type":"playerDebug","msg":"$msg"}""")
+            }
+
+            // ★ JS 인터페이스
+            wv.addJavascriptInterface(object : Any() {
                 @JavascriptInterface
-                fun capture(url: String) {
+                fun cap(url: String) {
                     if (captured || !isAudio(url)) return
                     captured = true
-                    android.util.Log.d("XWare/Extract", "✅ URL 캡처: ${url.take(80)}")
-                    val finalTitle = capturedTitle
-                    cleanup(wv, container, rootView)
-                    onResult(Result(url, finalTitle))
+                    dbg("✅ 스트림 캡처: ${url.take(80)}")
+                    val t = capturedTitle
+                    cleanup()
+                    onResult(Result(url, t))
                 }
-
                 @JavascriptInterface
                 fun setTitle(t: String) { capturedTitle = t }
-
                 @JavascriptInterface
-                fun log(msg: String) {
-                    android.util.Log.d("XWare/Extract", "[JS] $msg")
-                    activity.sendToWebView("""{"type":"playerDebug","msg":"[WV] $msg"}""")
-                }
-
+                fun log(msg: String) = dbg("[JS] $msg")
             }, "_XW")
 
             wv.webViewClient = object : WebViewClient() {
 
-                // ★ onPageStarted: 페이지 JS 실행 전에 오버라이드 주입
-                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                    android.util.Log.d("XWare/Extract", "onPageStarted: $url")
-                    // fetch/XHR 오버라이드를 최대한 빨리 주입
-                    view.evaluateJavascript(JS_OVERRIDE, null)
-                    super.onPageStarted(view, url, favicon)
-                }
-
-                override fun onPageFinished(view: WebView, url: String) {
-                    android.util.Log.d("XWare/Extract", "onPageFinished: $url")
-
-                    // 즉시 추출 시도 (ytInitialPlayerResponse)
-                    view.evaluateJavascript(JS_EXTRACT_IMMEDIATE, null)
-
-                    // 자동 재생 트리거
-                    view.evaluateJavascript(JS_AUTOPLAY, null)
-
-                    // 2초 후 재시도 (비동기 로드 대비)
-                    mainHandler.postDelayed({
-                        if (!captured) {
-                            view.evaluateJavascript(JS_EXTRACT_IMMEDIATE, null)
-                            view.evaluateJavascript(JS_AUTOPLAY, null)
-                        }
-                    }, 2000)
-
-                    // 5초 후 재시도
-                    mainHandler.postDelayed({
-                        if (!captured) view.evaluateJavascript(JS_EXTRACT_IMMEDIATE, null)
-                    }, 5000)
-                }
-
-                // shouldInterceptRequest: 직접 요청 캡처 (일부 요청은 여기서 잡힘)
+                // ★ 핵심: YouTube 페이지 HTML에 스크립트를 직접 주입
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
                     val url = request.url.toString()
+
+                    // 오디오 스트림 캡처
                     if (!captured && isAudio(url)) {
                         captured = true
-                        android.util.Log.d("XWare/Extract", "✅ 인터셉트 캡처: ${url.take(80)}")
-                        val finalTitle = capturedTitle
-                        cleanup(wv, container, rootView)
-                        onResult(Result(url, finalTitle))
+                        dbg("✅ 인터셉트 캡처: ${url.take(80)}")
+                        val t = capturedTitle
+                        cleanup()
+                        mainHandler.post { onResult(Result(url, t)) }
+                        return null
                     }
-                    return super.shouldInterceptRequest(view, request)
+
+                    // YouTube 메인 페이지 HTML에 스크립트 주입
+                    if (request.isForMainFrame && isYouTubeWatch(url)) {
+                        return injectIntoPage(url)
+                    }
+
+                    return null
                 }
 
-                override fun onReceivedError(
-                    view: WebView,
-                    request: WebResourceRequest,
-                    error: WebResourceError
-                ) {
-                    if (request.isForMainFrame)
-                        android.util.Log.e("XWare/Extract", "Page error: ${error.description}")
+                override fun onPageFinished(view: WebView, url: String) {
+                    dbg("페이지 로드 완료")
+
+                    // ytInitialPlayerResponse 추출 시도
+                    view.evaluateJavascript("""
+                        (function(){
+                          try{
+                            var p=window.ytInitialPlayerResponse;
+                            if(!p||!p.streamingData){window._XW.log('streamingData 없음');return;}
+                            var fmts=(p.streamingData.adaptiveFormats||[])
+                              .concat(p.streamingData.formats||[]);
+                            var audio=fmts.filter(function(f){
+                              return f.mimeType&&f.mimeType.indexOf('audio/')===0&&f.url;
+                            });
+                            audio.sort(function(a,b){return(b.bitrate||0)-(a.bitrate||0);});
+                            if(audio.length>0){window._XW.cap(audio[0].url);return;}
+                            window._XW.log('url 없음, signatureCipher 확인: '+
+                              (fmts.filter(function(f){return f.signatureCipher;}).length)+'개');
+                            var t=p.videoDetails&&p.videoDetails.title||'';
+                            if(t)window._XW.setTitle(t);
+                          }catch(e){window._XW.log('오류: '+e);}
+                        })();
+                    """.trimIndent(), null)
+
+                    // ★ 실제 터치 이벤트 시뮬레이션 (사용자 제스처)
+                    mainHandler.postDelayed({
+                        if (!captured) triggerPlayback(view)
+                    }, 1500)
+                    mainHandler.postDelayed({
+                        if (!captured) triggerPlayback(view)
+                    }, 4000)
                 }
             }
 
             wv.webChromeClient = object : WebChromeClient() {
-                override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
-                    android.util.Log.d("XWare/WV-Console", msg.message())
-                    return true
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    request.grant(request.resources)
                 }
             }
 
-            // 25초 타임아웃
+            // 30초 타임아웃
             mainHandler.postDelayed({
                 if (!captured) {
                     captured = true
-                    android.util.Log.w("XWare/Extract", "⏰ 타임아웃: $videoId")
-                    activity.sendToWebView("""{"type":"playerDebug","msg":"⏰ 타임아웃 - 스트림 캡처 실패"}""")
-                    cleanup(wv, container, rootView)
+                    dbg("⏰ 타임아웃")
+                    cleanup()
                     onResult(null)
                 }
-            }, 25000)
+            }, 30000)
 
-            android.util.Log.d("XWare/Extract", "🚀 로드 시작: $videoId")
-            activity.sendToWebView("""{"type":"playerDebug","msg":"🚀 YouTube 로드 중..."}""")
-            wv.loadUrl("https://www.youtube.com/watch?v=$videoId&autoplay=1&hl=ko")
+            dbg("🚀 YouTube 페이지 로드: $videoId")
+            wv.loadUrl("https://www.youtube.com/watch?v=$videoId&autoplay=1&hl=ko&gl=KR")
         }
     }
 
-    private fun cleanup(wv: WebView, container: FrameLayout, root: ViewGroup) {
-        mainHandler.post {
-            try { wv.stopLoading(); wv.destroy() } catch (e: Exception) {}
-            try { root.removeView(container) } catch (e: Exception) {}
+    /** YouTube 페이지 HTML을 가져와서 스크립트를 <head> 최상단에 주입 */
+    private fun injectIntoPage(url: String): WebResourceResponse? {
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .header("Accept-Language", "ko-KR,ko;q=0.9,en;q=0.8")
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .build()
+
+            val resp = http.newCall(req).execute()
+            val html = resp.body?.string() ?: return null
+            val mime = resp.header("Content-Type", "text/html") ?: "text/html"
+            resp.close()
+
+            // <head> 바로 다음에 스크립트 주입
+            val injected = when {
+                html.contains("<head>", ignoreCase = true) ->
+                    html.replaceFirst(
+                        Regex("<head>", RegexOption.IGNORE_CASE),
+                        "<head>$INJECT_SCRIPT"
+                    )
+                html.contains("<html", ignoreCase = true) ->
+                    html.replaceFirst(
+                        Regex("<html[^>]*>", RegexOption.IGNORE_CASE),
+                        "$0$INJECT_SCRIPT"
+                    )
+                else -> "$INJECT_SCRIPT$html"
+            }
+
+            android.util.Log.d("XWare/Extract", "✅ HTML 주입 완료 (${injected.length} bytes)")
+
+            WebResourceResponse(
+                "text/html",
+                "UTF-8",
+                ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
+            )
+        } catch (e: Exception) {
+            android.util.Log.e("XWare/Extract", "HTML 주입 실패: ${e.message}")
+            null
         }
+    }
+
+    /** 재생 버튼 클릭 + 터치 이벤트 시뮬레이션 */
+    private fun triggerPlayback(view: WebView) {
+        // 1. MotionEvent 시뮬레이션 (사용자 제스처로 인식됨)
+        val w = view.width.coerceAtLeast(1).toFloat()
+        val h = view.height.coerceAtLeast(1).toFloat()
+        val cx = w / 2f
+        val cy = h * 0.45f
+        val t = android.os.SystemClock.uptimeMillis()
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, cx, cy, 0))
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 80, MotionEvent.ACTION_UP, cx, cy, 0))
+
+        // 2. JS로 재생 트리거
+        view.evaluateJavascript("""
+            (function(){
+              var v=document.querySelector('video');
+              if(v){v.muted=false;v.play().catch(function(){});}
+              var b=document.querySelector('.ytp-play-button');
+              if(b&&b.title&&b.title.indexOf('재생')>=0)b.click();
+              var mp=document.getElementById('movie_player');
+              if(mp&&mp.playVideo)try{mp.playVideo();}catch(e){}
+            })();
+        """.trimIndent(), null)
     }
 
     private fun isAudio(url: String): Boolean {
@@ -276,6 +291,9 @@ class StreamExtractor(private val activity: MainActivity) {
                url.contains("itag=249") ||
                url.contains("itag=599") ||
                url.contains("itag=600") ||
-               (url.contains("googlevideo.com") && url.contains("&aitags="))
+               (url.contains("aitags=") && url.contains("googlevideo"))
     }
+
+    private fun isYouTubeWatch(url: String) =
+        url.contains("youtube.com/watch") && url.contains("v=")
 }
